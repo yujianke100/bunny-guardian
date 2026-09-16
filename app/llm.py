@@ -228,7 +228,7 @@ def _assert_private(url: str, ns: str = "") -> None:
 # ------------------------------------------------------------------ 调用
 
 def _payload(messages: list[dict], stream: bool, temperature: float, max_tokens: int,
-             thinking: bool = False, cfg: dict | None = None) -> bytes:
+             thinking: bool = False, cfg: dict | None = None, no_think: bool = True) -> bytes:
     cfg = cfg or config()
     body = {
         "model": cfg["model"],
@@ -238,6 +238,13 @@ def _payload(messages: list[dict], stream: bool, temperature: float, max_tokens:
         "stream": stream,
         "chat_template_kwargs": {"enable_thinking": bool(thinking)},
     }
+    # 关掉「思考」通道要**两个**参数一起给：这个 relay 上的 DeepSeek 只认
+    # `reasoning_effort: none`（实测 2026-09-16），而 `chat_template_kwargs`
+    # 那一个它照收不误、照样思考 —— 结果思考把 max_tokens 吃光，正文一个字不剩，
+    # 表面症状是「模型没返回内容」。别删这一个。
+    # 见 references/llm-endpoint-thinking.md。
+    if not thinking and no_think:
+        body["reasoning_effort"] = "none"
     return json.dumps(body, ensure_ascii=False).encode("utf-8")
 
 
@@ -247,13 +254,26 @@ def _request(messages, stream, temperature, max_tokens, timeout, ns: str = ""):
         raise LLMError("还没配置模型端点。" if not ns else f"还没配置模型端点（{ns}）。")
     url = f"{cfg['base_url']}/chat/completions"
     _assert_private(url, ns)
-    req = urllib.request.Request(url, data=_payload(messages, stream, temperature, max_tokens, cfg=cfg),
-                                 method="POST")
-    req.add_header("Content-Type", "application/json")
-    key = load_key(ns)
-    if key:
-        req.add_header("Authorization", f"Bearer {key}")
-    return urllib.request.urlopen(req, timeout=timeout)
+
+    def _send(no_think: bool):
+        req = urllib.request.Request(
+            url, data=_payload(messages, stream, temperature, max_tokens,
+                               cfg=cfg, no_think=no_think), method="POST")
+        req.add_header("Content-Type", "application/json")
+        key = load_key(ns)
+        if key:
+            req.add_header("Authorization", f"Bearer {key}")
+        return urllib.request.urlopen(req, timeout=timeout)
+
+    try:
+        return _send(True)
+    except urllib.error.HTTPError as e:
+        # 有的端点不认 reasoning_effort（400/422，个别网关给 404）——
+        # 去掉这个字段再来一次，别把「端点不认识这个开关」变成「模型用不了」。
+        if e.code not in (400, 404, 422):
+            raise
+        _ = e.read()
+        return _send(False)
 
 
 def chat(messages: list[dict], temperature: float = 0.3, max_tokens: int = 1600,
@@ -301,9 +321,14 @@ def stream_chat_events(messages: list[dict], temperature: float = 0.3, max_token
                 break
             try:
                 obj = json.loads(chunk)
-                delta = obj["choices"][0].get("delta") or {}
+                choice = obj["choices"][0]
+                delta = choice.get("delta") or {}
             except (KeyError, IndexError, json.JSONDecodeError):
                 continue
+            # 结束原因也要带出来：正文为空时调用方要能分清「模型一句话没说」
+            # 和「预算被思考吃光了（length）」—— 后者靠猜是猜不出来的。
+            if choice.get("finish_reason"):
+                yield {"end": choice["finish_reason"], "usage": obj.get("usage") or {}}
             think = delta.get("reasoning_content") or delta.get("reasoning") or ""
             if think:
                 yield {"r": think}
