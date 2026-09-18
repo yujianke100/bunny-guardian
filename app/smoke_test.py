@@ -26,6 +26,7 @@ import urllib.parse
 import urllib.request
 from urllib.parse import quote
 from pathlib import Path
+from html.parser import HTMLParser
 
 from cycle import RING_COLORS   # 校验环图配色是否真的渲染进 HTML
 
@@ -133,6 +134,63 @@ def check(name, cond, extra=""):
 def csrf_of(html: str) -> str:
     m = re.search(r'name="csrf" value="([^"]+)"', html)
     return m.group(1) if m else ""
+
+
+def _tables_fit_narrow():
+    """所有模板里的 `<table>`：要么在横向滚动容器里，要么自己声明了单元格换行。
+
+    背景：全局 `th,td{white-space:nowrap}` 配上 `table{width:100%}`，一张表的最窄宽度
+    就是「各列最长单元格之和」—— 容器再窄也压不下去，于是表格连整页一起被顶出去。
+    2026-09-18 现场：/admin「备份范围」是三列长中文，最窄 638px，390 视口的手机上
+    整页横向溢出 279px，卡片里的字直接跑到屏幕外。
+
+    放行两种写法：外面套 `.tablewrap`（或内联 `overflow-x:auto`）横滑；
+    或者表自己带的类在 app.css 里有 `white-space:normal` 的规则（能换行）。
+    判断是按「选择器里出现过的类名」放行的，所以 `.foo td.bar` 会顺手给 `.foo` 背书 ——
+    宁可宽一点也别漏；真正的兜底是窄屏实测（见 tests/narrow_viewport_check.py）。
+    """
+    here = pathlib.Path(__file__).resolve().parent
+    css = (here / "static" / "app.css").read_text(encoding="utf-8")
+    wrap_cls = set()
+    for m in re.finditer(r"([^{}]+)\{([^{}]*)\}", css):
+        if "white-space:normal" not in m.group(2):
+            continue
+        for sel in m.group(1).split(","):
+            wrap_cls.update(re.findall(r"\.([A-Za-z][\w-]*)", sel))
+    scroll_cls = {"tablewrap"}
+    bad = []
+
+    def named(attrs, names):
+        return bool(names.intersection((attrs.get("class") or "").split()))
+
+    class _P(HTMLParser):
+        VOID = ("br", "img", "input", "meta", "link", "hr")
+
+        def __init__(self):
+            super().__init__()
+            self.stack = []
+
+        def handle_starttag(self, tag, attrs):
+            d = dict(attrs)
+            if tag == "table":
+                in_scroll = any(named(x, scroll_cls) or "overflow-x" in (x.get("style") or "")
+                                for x in self.stack)
+                if not in_scroll and not named(d, wrap_cls):
+                    bad.append("%s 第 %d 行 class=%r" % (f.name, self.getpos()[0],
+                                                         d.get("class") or "(没有类)"))
+            if tag not in self.VOID:
+                self.stack.append(d)
+
+        def handle_endtag(self, tag):
+            if tag in self.VOID:
+                return
+            if self.stack:
+                self.stack.pop()
+
+    for f in sorted((here / "templates").rglob("*.html")):
+        p = _P()
+        p.feed(f.read_text(encoding="utf-8"))
+    return (not bad), "；".join(bad[:6])
 
 
 def main() -> int:
@@ -574,7 +632,7 @@ def main() -> int:
           and "身体数据" not in _pb)
     check("脚本版本已升级（片段替换与委托点击靠新代码）",
           "/static/app.js?v=18" in _pb and "/static/calendar.js?v=8" in _pb
-          and "/static/app.css?v=19" in _pb)
+          and "/static/app.css?v=20" in _pb)   # 改 app.css 时这里要跟着改
 
     # ---- 点今天要一次记满推算天数（曾经被「不越过今天」砍成 1 天，用户以为没记上） ----
     _td = today.isoformat()
@@ -819,10 +877,17 @@ def main() -> int:
         c.execute("DELETE FROM cycles WHERE start_date>=?", (_w.isoformat(),))
         c.commit()
 
+    # 下面几条 fixture 的日期一律相对今天取。病历页默认「最近一个月」（31 天），
+    # 写死的日期过一阵就滑出这个窗口，套件会在某天毫无预兆地变红 ——
+    # 2026-09-12 就是这么红掉的：那笔 2026-08-12 的就诊滑到窗口外，
+    # 「病历页把疾病事件与就医排在同一条时间轴」开始失败，代码一行没动。
+    _d_cond = (today - _dt.timedelta(days=3)).isoformat()
+    _d_visit = (today - _dt.timedelta(days=2)).isoformat()
+
     st, body = call(op, "/conditions")
     tok = csrf_of(body)
     st, _ = call(op, "/conditions/add", {"csrf": tok, "name": "测试用疾病档案", "status": "active",
-                                         "diagnosed_date": "2026-08-10", "hospital": "某医院",
+                                         "diagnosed_date": _d_cond, "hospital": "某医院",
                                          "department": "妇科", "summary": "冒烟测试记录"}, follow=False)
     check("新增疾病档案", st == 303, f"status={st}")
 
@@ -831,7 +896,7 @@ def main() -> int:
     cid = m.group(1) if m else "0"
     check("疾病列表出现新档案", cid != "0")
     if cid != "0":
-        st, _ = call(op, f"/conditions/{cid}/event", {"csrf": csrf_of(body), "event_date": "2026-08-10",
+        st, _ = call(op, f"/conditions/{cid}/event", {"csrf": csrf_of(body), "event_date": _d_cond,
                                                       "kind": "exam", "title": "妇科超声",
                                                       "detail": "经腹超声", "result": "未见明显异常"},
                      follow=False)
@@ -858,7 +923,7 @@ def main() -> int:
             check("事件附件已落库", n_ev >= 1, f"ref_kind=event 的附件数={n_ev}")
 
     st, body = call(op, "/visits")
-    st, _ = call(op, "/visits/add", {"csrf": csrf_of(body), "visit_date": "2026-08-12",
+    st, _ = call(op, "/visits/add", {"csrf": csrf_of(body), "visit_date": _d_visit,
                                      "hospital": "某医院", "department": "妇科",
                                      "reason": "月经不规律", "diagnosis": "随访观察",
                                      "plan": "3 个月后复查", "cost": "320.5"}, follow=False)
@@ -1819,6 +1884,10 @@ def main() -> int:
     _admin = call(op, "/admin")[1]
     check("管理页写明备份范围（记录备份 / 知识库不备份）",
           "备份范围（确认一下）" in _admin and "不备份" in _admin and "不占 GitHub" in _admin)
+    # 上面那条只查文字在不在，查不出「表格把整页顶出去」。
+    # 补一条真的走得动 DOM 树的：见下面 _tables_fit_narrow。
+    check("模板里的表格都关得住（在横向滚动容器里，或自己声明了换行）",
+          *_tables_fit_narrow())
     check("管理页显示知识库规模与清理入口",
           "知识库规模" in _admin and "AI 资料笔记" in _admin and "/admin/kb/cleanup" in _admin)
 

@@ -315,9 +315,27 @@ details.fold[open]>summary{margin-bottom:2px}
 .sympt th,.sympt td{padding:7px 6px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
 .sympt th{font-size:.76rem;color:var(--muted);font-weight:600;white-space:nowrap}
 .sympt td.num,.sympt th.num{text-align:right;white-space:nowrap;width:62px}
-.sympt td.nm{word-break:break-word;line-height:1.5}
+/* 注意：白名单里的 white-space:normal 不能省 —— 全局 th,td 是 nowrap，
+   光写 word-break:break-word 是空转，名字一长表格照样往外顶。 */
+.sympt td.nm{word-break:break-word;white-space:normal;line-height:1.5}
 .sympt tbody tr:last-child td{border-bottom:0}
 .sympt tbody tr:hover{background:var(--card-2)}
+
+/* 备份范围：同类的坑。三列都是长中文，全局 th,td 是 nowrap —— 这张表的最窄需求
+   有 638px，容器再窄也压不下去。单元格必须允许换行；三列要 ~620px 才排得开，
+   排不开就竖排成「内容 + 两行结论」（td 上的 data-k 就是竖排时的行首标签）。 */
+.scope{font-size:.88rem}
+.scope th,.scope td{padding:8px 8px;white-space:normal;word-break:break-word;vertical-align:top}
+.scope td.k{font-weight:600}
+@media (max-width:700px){
+  .scope,.scope tbody,.scope tr,.scope td{display:block}
+  .scope thead{display:none}
+  .scope tr{padding:10px 0 8px;border-bottom:1px solid var(--line)}
+  .scope tbody tr:last-child{border-bottom:0}
+  .scope td{border-bottom:0;padding:2px 0}
+  .scope td.k{padding-bottom:4px}
+  .scope td[data-k]::before{content:attr(data-k) "：";color:var(--muted);font-size:.8rem}
+}
 .pager{display:flex;align-items:center;gap:10px;justify-content:center;margin:10px 0 2px}
 .pager[hidden]{display:none}
 .pager [data-pg-info]{font-size:.82rem}
