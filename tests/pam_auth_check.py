@@ -126,7 +126,19 @@ def main() -> int:
         check("管理员仍可重置非 PAM 用户密码",
               r_rst_local.status_code == 303 and "new_password=" in r_rst_local.headers.get("location", ""))
 
-        # 6. Socket 异常时 fail-closed
+        # 6. 临时回退开关：仅 bob 允许回退本地库口令，alice 仍严格走 PAM
+        os.environ["BG_PAM_FALLBACK_USERS"] = "bob"
+        check("alice 仍不能用旧库密码登录",
+              client.post("/login", data={"username": "alice", "password": "local-old-alice-pw"}, follow_redirects=False).status_code == 200)
+        client_b = TestClient(mainm.app)
+        check("bob 可用系统密码登录",
+              client_b.post("/login", data={"username": "bob", "password": "sys-bob-pass"}, follow_redirects=False).status_code == 303)
+        client_b2 = TestClient(mainm.app)
+        check("bob 也可回退本地库密码登录",
+              client_b2.post("/login", data={"username": "bob", "password": "local-old-bob-pw"}, follow_redirects=False).status_code == 303)
+        os.environ.pop("BG_PAM_FALLBACK_USERS", None)
+
+        # 7. Socket 异常时 fail-closed
         os.environ["BG_PAM_SOCK"] = str(TMP / "missing.sock")
         check("Socket 缺失时 fail-closed", authm.verify_pam_password("alice", "sys-alice-pass") is False)
     finally:

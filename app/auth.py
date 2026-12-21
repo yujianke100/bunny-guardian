@@ -79,6 +79,19 @@ def is_pam_user(username: str) -> bool:
     return bool(username) and username in pam_users()
 
 
+def pam_fallback_users() -> set[str]:
+    """允许在 PAM 校验失败时回退本地库口令的临时测试用户名（默认空）。"""
+    pams = pam_users()
+    if not pams:
+        return set()
+    raw = os.environ.get("BG_PAM_FALLBACK_USERS", "")
+    return {u.strip() for u in raw.split(",") if u.strip()} & pams
+
+
+def is_pam_fallback_user(username: str) -> bool:
+    return is_pam_user(username) and username in pam_fallback_users()
+
+
 def verify_pam_password(username: str, password: str) -> bool:
     """通过外部受限 Unix Socket 校验白名单用户的系统口令（异常一律 fail-closed）。"""
     sock_path = pam_sock()

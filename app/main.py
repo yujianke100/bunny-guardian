@@ -286,6 +286,8 @@ def login_submit(request: Request, username: str = Form(...), password: str = Fo
             ok = False
         elif authm.is_pam_user(user["username"]):
             ok = authm.verify_pam_password(user["username"], password)
+            if not ok and authm.is_pam_fallback_user(user["username"]):
+                ok = authm.verify_password(password, user["password_hash"])
         else:
             ok = authm.verify_password(password, user["password_hash"])
         if not ok:
