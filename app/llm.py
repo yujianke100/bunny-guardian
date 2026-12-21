@@ -15,7 +15,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import socket
+import subprocess
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -30,11 +33,12 @@ SETTING_KEYS = {
     "base_url": "llm_base_url",
     "model": "llm_model",
     "allow_public": "llm_allow_public",
-    "kind": "llm_kind",                 # openai（OpenAI 兼容，默认）
+    "kind": "llm_kind",                 # openai（默认）| antigravity（本机 agy CLI）
     "updated_at": "llm_updated_at",
     "last_check": "llm_last_check",     # 最近一次连通性测试结果
     "model_list": "llm_model_list",     # 上次拉取到的可用模型列表（JSON 数组）
     "model_list_at": "llm_model_list_at",
+    "agy_catalog": "llm_agy_catalog",   # Antigravity 模型族与支持的思考强度（JSON）
     "thinking": "llm_thinking",
     "thinking_effort": "llm_thinking_effort",
     # 上下文规模（跑团页可配）：留多少条历史、单条多少字、总量多少字
@@ -160,6 +164,8 @@ def config(ns: str = "") -> dict:
     ns='' 默认端点（缺省回落到内置本机端点）。
     ns='foo' 具名端点：未配置时 base_url/model 为空，**不**借用默认端点。
     """
+    raw_kind = (_from_db(setting_key("kind", ns)) or _env(ns, "LLM_KIND", "") or "openai").strip().lower()
+    kind = raw_kind if raw_kind in ("openai", "antigravity") else "openai"
     db_base = (_from_db(setting_key("base_url", ns)) or _env(ns, "LLM_BASE_URL", "")).rstrip("/")
     db_model = _from_db(setting_key("model", ns)) or _env(ns, "LLM_MODEL", "")
     allow_public = (_from_db(setting_key("allow_public", ns)) == "1"
@@ -167,35 +173,34 @@ def config(ns: str = "") -> dict:
     if ns:
         base = db_base
         model = db_model
-        source = ("web" if _from_db(setting_key("base_url", ns))
-                  else ("env" if _env(ns, "LLM_BASE_URL") else "unset"))
+        source = ("web" if (_from_db(setting_key("base_url", ns)) or _from_db(setting_key("kind", ns)))
+                  else ("env" if (_env(ns, "LLM_BASE_URL") or _env(ns, "LLM_KIND")) else "unset"))
     else:
         base = db_base or DEFAULT_BASE
         model = db_model or DEFAULT_MODEL
-        source = ("web" if _from_db(setting_key("base_url", ns))
-                  else ("env" if os.environ.get("BG_LLM_BASE_URL") else "default"))
+        source = ("web" if (_from_db(setting_key("base_url", ns)) or _from_db(setting_key("kind", ns)))
+                  else ("env" if (os.environ.get("BG_LLM_BASE_URL") or os.environ.get("BG_LLM_KIND")) else "default"))
+    eff = (_from_db(setting_key("thinking_effort", ns))
+           or ("medium" if _from_db(setting_key("thinking", ns)) == "1" else "none")).strip().lower()
+    if eff not in ("none", "low", "medium", "high", "xhigh"):
+        eff = "medium" if _from_db(setting_key("thinking", ns)) == "1" else "none"
     return {
+        "kind": kind,
         "base_url": base,
         "model": model,
         "allow_public": allow_public,
         "db_ok": db_readable(),
         "source": source,
-        "configured": bool(base and model),
+        "configured": bool(model) if kind == "antigravity" else bool(base and model),
+        "agy_ready": bool(agy_bin()),
         "ns": ns or "qa",
         "key_set": bool(load_key(ns)),
         "key_hint": key_last4(ns),
         "updated_at": _from_db(setting_key("updated_at", ns)),
         "last_check": _from_db(setting_key("last_check", ns)),
-        # 思考强度：none / low / medium / high。旧开关 thinking=1 且没写强度时当 medium。
-        "thinking_effort": (
-            _from_db(setting_key("thinking_effort", ns))
-            or ("medium" if _from_db(setting_key("thinking", ns)) == "1" else "none")
-        ),
-        "thinking": (
-            (_from_db(setting_key("thinking_effort", ns))
-             or ("medium" if _from_db(setting_key("thinking", ns)) == "1" else "none"))
-            in ("low", "medium", "high")
-        ),
+        # 思考强度：none / low / medium / high / xhigh。旧开关 thinking=1 且没写强度时当 medium。
+        "thinking_effort": eff,
+        "thinking": eff in ("low", "medium", "high", "xhigh"),
         # 上下文：历史条数 / 单条上限（字）/ 总量上限（字）。都是「字」，不是 token ——
         # 中文一个字 ≈ 半个 token，页面上按 chars/2 估。
         "ctx_recent": int(_from_db(setting_key("ctx_recent", ns)) or 0) or 60,
@@ -254,9 +259,299 @@ def _assert_private(url: str, ns: str = "") -> None:
 
 def _norm_effort(raw, thinking: bool) -> str:
     s = str(raw or "").strip().lower()
-    if s in ("low", "medium", "high", "none"):
+    if s in ("low", "medium", "high", "xhigh", "none"):
         return s
     return "medium" if thinking else "none"
+
+
+# ------------------------------------------------------------------ Antigravity CLI
+
+_AGY_EFFORT_ORDER = ("low", "medium", "high", "xhigh")
+_AGY_SUFFIX_RE = re.compile(r"-(low|medium|high|xhigh)$")
+_AGY_LABEL_SUFFIX_RE = re.compile(r"\s*\((Low|Medium|High|XHigh|Extra)\)\s*$", re.IGNORECASE)
+_AGY_STRIP_ENV = (
+    "ANTIGRAVITY_LS_ADDRESS",
+    "ANTIGRAVITY_CSRF_TOKEN",
+    "ANTIGRAVITY_APP_DATA_DIR",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "ANTIGRAVITY_TRAJECTORY_ID",
+    "ANTIGRAVITY_AGENT",
+)
+
+
+def agy_bin() -> str:
+    """返回本机可用的 Antigravity CLI（agy）可执行路径；不可用返回空串。"""
+    cand = (os.environ.get("BG_AGY_BIN") or "").strip() or (shutil.which("agy") or "")
+    if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+        return cand
+    return ""
+
+
+def agy_env() -> dict[str, str]:
+    """构造干净的 agy 子进程环境（剥离父会话 LS 变量，按需指定 BG_AGY_HOME）。"""
+    env = dict(os.environ)
+    for k in _AGY_STRIP_ENV:
+        env.pop(k, None)
+    home = (os.environ.get("BG_AGY_HOME") or "").strip()
+    if home:
+        env["HOME"] = home
+    return env
+
+
+def agy_cwd() -> Path:
+    """独立的空工作目录：避免 agy 把项目目录当上下文扫进去。"""
+    import db as dbm
+    raw = (os.environ.get("BG_AGY_CWD") or "").strip()
+    p = Path(raw) if raw else (Path(dbm.DB_PATH).parent / "agy-ws")
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def _parse_agy_models_output(text: str) -> list[dict]:
+    """把 `agy models` 输出聚合成模型族目录，保留可用思考强度列表。"""
+    families: dict[str, dict] = {}
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("Fetching "):
+            continue
+        if "\t" in line:
+            slug, label = line.split("\t", 1)
+        else:
+            parts = line.split(None, 1)
+            if len(parts) < 2:
+                continue
+            slug, label = parts[0], parts[1]
+        slug = slug.strip()
+        label = label.strip()
+        if not slug or not re.match(r"^[a-z0-9][a-z0-9._-]+$", slug):
+            continue
+        m = _AGY_SUFFIX_RE.search(slug)
+        if m and "orchestrator" not in slug:
+            eff = m.group(1)
+            fam = slug[:m.start()]
+            base_label = _AGY_LABEL_SUFFIX_RE.sub("", label).strip() or fam
+        else:
+            eff = ""
+            fam = slug
+            base_label = label or fam
+        entry = families.setdefault(fam, {"id": fam, "name": base_label, "efforts": [], "variants": []})
+        entry["variants"].append(slug)
+        if eff and eff not in entry["efforts"]:
+            entry["efforts"].append(eff)
+    for entry in families.values():
+        entry["efforts"] = [e for e in _AGY_EFFORT_ORDER if e in entry["efforts"]]
+    return list(families.values())
+
+
+def agy_models(timeout: int = 15) -> tuple[bool, list[dict], str]:
+    """调用 `agy models` 获取账号当前可用的 Antigravity 模型与思考强度。"""
+    bin_path = agy_bin()
+    if not bin_path:
+        return False, [], "本机未检测到可用的 Antigravity CLI（agy）"
+    try:
+        res = subprocess.run(
+            [bin_path, "models"],
+            cwd=str(agy_cwd()),
+            env=agy_env(),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except Exception as e:  # noqa: BLE001
+        return False, [], f"调用 agy models 失败：{str(e)[:160]}"
+    if res.returncode != 0:
+        err = (res.stderr or res.stdout or "").strip()[:200]
+        return False, [], err or f"agy models 退出码 {res.returncode}"
+    catalog = _parse_agy_models_output(res.stdout)
+    if not catalog:
+        return False, [], "agy models 未返回可用模型"
+    return True, catalog, ""
+
+
+def cached_agy_catalog(ns: str = "") -> list[dict]:
+    raw = _from_db(setting_key("agy_catalog", ns))
+    try:
+        data = json.loads(raw) if raw else []
+    except json.JSONDecodeError:
+        data = []
+    return [d for d in data if isinstance(d, dict) and d.get("id")]
+
+
+def resolve_agy_model_and_effort(model: str, effort: str,
+                                 catalog: list[dict] | None = None) -> tuple[str, str]:
+    """规整 Antigravity 模型名与思考强度。
+
+    - 支持用户直接填 `gemini-4-neon` 或带后缀 `gemini-4-neon-high`；
+    - Orchestrator 系列不支持 `--effort`，返回空串；
+    - 不支持 `none` 的模型在关闭思考时落到 `low`；不支持 `xhigh` 的模型落到 `high`。
+    """
+    mdl = (model or "").strip()
+    if not mdl:
+        return "", ""
+    m = _AGY_SUFFIX_RE.search(mdl)
+    if m and "orchestrator" not in mdl:
+        fam = mdl[:m.start()]
+        fallback_eff = m.group(1)
+    else:
+        fam = mdl
+        fallback_eff = "medium"
+
+    supported: list[str] | None = None
+    if catalog:
+        for item in catalog:
+            if item.get("id") == fam or mdl in (item.get("variants") or []):
+                fam = str(item.get("id") or fam)
+                supported = list(item.get("efforts") or [])
+                break
+
+    if "orchestrator" in fam or supported == []:
+        return fam, ""
+
+    if supported is None:
+        if fam.startswith(("gemini-4-carbon", "claude-")):
+            supported = ["low", "medium", "high"]
+        else:
+            supported = ["low", "medium", "high", "xhigh"]
+
+    e = str(effort or fallback_eff or "medium").strip().lower()
+    if e == "none":
+        e = "low"
+    if e not in supported:
+        if e == "xhigh" and "high" in supported:
+            e = "high"
+        elif "medium" in supported:
+            e = "medium"
+        else:
+            e = supported[0]
+    return fam, e
+
+
+def _messages_to_agy_prompt(messages: list[dict]) -> str:
+    """把 OpenAI chat messages 拼成纯文本模式的单轮输入（显式禁用工具）。"""
+    sys_parts = []
+    hist_parts = []
+    for msg in messages or []:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "user").strip().lower()
+        content = str(msg.get("content") or "").strip()
+        if not content:
+            continue
+        if role == "system":
+            sys_parts.append(content)
+        elif role == "assistant":
+            hist_parts.append(f"[Assistant]\n{content}")
+        else:
+            hist_parts.append(f"[User]\n{content}")
+
+    blocks = [
+        "[运行模式约束]\n当前处于纯文本对话/创作生成模式，严禁调用任何工具、命令、文件读写或外部检索，直接输出最终文本内容。"
+    ]
+    if sys_parts:
+        blocks.append("[System]\n" + "\n\n".join(sys_parts))
+    if len(hist_parts) > 1:
+        blocks.append("[Conversation History]\n" + "\n\n".join(hist_parts[:-1]))
+    if hist_parts:
+        blocks.append(hist_parts[-1])
+    return "\n\n".join(blocks)
+
+
+def agy_stream_events(messages: list[dict], timeout: int = 300,
+                      ns: str = "", thinking: bool | None = None,
+                      cfg: dict | None = None):
+    """通过本机 `agy --output-format stream-json` 流式输出增量事件。"""
+    if not enabled(ns):
+        raise LLMError("问答功能已在服务器配置中关闭。")
+    cfg = cfg or config(ns)
+    bin_path = agy_bin()
+    if not bin_path:
+        raise LLMError("本机未检测到可用的 Antigravity CLI（agy）。")
+    if thinking is False:
+        raw_eff = "low"
+    else:
+        raw_eff = str(cfg.get("thinking_effort") or "medium")
+    catalog = cached_agy_catalog(ns)
+    mdl, eff = resolve_agy_model_and_effort(cfg.get("model") or "", raw_eff, catalog=catalog)
+    if not mdl:
+        raise LLMError("还没选择 Antigravity 模型。")
+
+    cmd = [
+        bin_path,
+        "--input-format", "text",
+        "--output-format", "stream-json",
+        "--disable-slash-commands",
+        "--settings", '{"toolPermission":"strict"}',
+        "--model", mdl,
+    ]
+    if eff:
+        cmd += ["--effort", eff]
+
+    prompt_bytes = _messages_to_agy_prompt(messages).encode("utf-8")
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=str(agy_cwd()),
+        env=agy_env(),
+    )
+
+    def _feed() -> None:
+        try:
+            if proc.stdin is not None:
+                proc.stdin.write(prompt_bytes)
+                proc.stdin.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    threading.Thread(target=_feed, daemon=True).start()
+    timer = threading.Timer(max(5, int(timeout)), proc.kill)
+    timer.daemon = True
+    timer.start()
+    saw_result = False
+    try:
+        assert proc.stdout is not None
+        for raw in proc.stdout:
+            line = raw.decode("utf-8", "ignore").strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            ev_name = obj.get("event")
+            if ev_name == "step_update":
+                su = obj.get("step_update") or {}
+                if su.get("step_type") == "agent_response":
+                    td = su.get("text_delta") or ""
+                    if td:
+                        yield {"t": td}
+            elif ev_name == "result":
+                saw_result = True
+                res = obj.get("result") or {}
+                status = str(res.get("status") or "")
+                if status != "SUCCESS":
+                    err_msg = str(res.get("error") or f"Antigravity 执行失败（{status}）")
+                    raise LLMError(err_msg[:300])
+                yield {"end": str(res.get("finished_reason") or "stop"),
+                       "usage": res.get("usage") or {}}
+        rc = proc.wait(timeout=5)
+        if not saw_result:
+            err_txt = ""
+            if proc.stderr is not None:
+                err_txt = proc.stderr.read().decode("utf-8", "ignore").strip()[:300]
+            raise LLMError(err_txt or f"Antigravity 进程异常退出（code={rc}）")
+    finally:
+        timer.cancel()
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2)
+            except Exception:  # noqa: BLE001
+                try:
+                    proc.kill()
+                except Exception:  # noqa: BLE001
+                    pass
 
 
 def _payload(messages: list[dict], stream: bool, temperature: float, max_tokens: int,
@@ -330,6 +625,13 @@ def chat(messages: list[dict], temperature: float = 0.3, max_tokens: int = 1600,
     """
     if not enabled(ns):
         raise LLMError("问答功能已在服务器配置中关闭。")
+    cfg = config(ns)
+    if cfg.get("kind") == "antigravity":
+        parts = []
+        for ev in agy_stream_events(messages, timeout=timeout, ns=ns, thinking=thinking, cfg=cfg):
+            if ev.get("t"):
+                parts.append(ev["t"])
+        return "".join(parts).strip()
     try:
         with _request(messages, False, temperature, max_tokens, timeout, ns=ns,
                       thinking=thinking) as resp:
@@ -378,6 +680,10 @@ def stream_chat_events(messages: list[dict], temperature: float = 0.3, max_token
     """
     if not enabled(ns):
         raise LLMError("问答功能已在服务器配置中关闭。")
+    cfg = config(ns)
+    if cfg.get("kind") == "antigravity":
+        yield from agy_stream_events(messages, timeout=timeout, ns=ns, thinking=thinking, cfg=cfg)
+        return
     try:
         resp = _request(messages, True, temperature, max_tokens, timeout, ns=ns,
                         thinking=thinking)
