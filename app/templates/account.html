@@ -54,6 +54,9 @@
 
 <div class="card">
   <h2>修改密码</h2>
+  {% if is_pam %}
+  <div class="note">当前账号使用主机系统密码登录，如需改密请在系统账户设置中修改，站内密码表单已停用。</div>
+  {% else %}
   <form method="post" action="/account/password" class="rowform c2">
     <input type="hidden" name="csrf" value="{{ user.csrf() }}">
     <div><label for="op">原密码</label><input id="op" type="password" name="old_password" autocomplete="current-password" required></div>
@@ -62,6 +65,7 @@
     <div class="span2"><button class="btn" type="submit">更新密码</button></div>
   </form>
   <div class="note">修改密码后，其他设备上的登录会话会被注销，当前设备保持登录。</div>
+  {% endif %}
 </div>
 
 <div class="card">

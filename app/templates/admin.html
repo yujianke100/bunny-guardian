@@ -155,13 +155,17 @@
           </form>
         </td>
         <td>{% if u.is_active %}<span class="tag ok">启用</span>{% else %}<span class="tag danger">停用</span>{% endif %}
-            {% if u.must_change_password %}<span class="tag warn">待改密</span>{% endif %}</td>
+            {% if u.username in pam_users %}<span class="tag ok">系统密码</span>{% elif u.must_change_password %}<span class="tag warn">待改密</span>{% endif %}</td>
         <td class="muted" style="font-size:.84rem">{{ u.last_login_at or "—" }}</td>
         <td class="wrap">
+          {% if u.username in pam_users %}
+          <span class="muted" style="font-size:.82rem;margin-right:6px">系统认证</span>
+          {% else %}
           <form class="inline" method="post" action="/admin/users/{{ u.id }}/password" data-confirm="重置 {{ u.username }} 的密码？">
             <input type="hidden" name="csrf" value="{{ user.csrf() }}">
             <button class="btn ghost small" type="submit">重置密码</button>
           </form>
+          {% endif %}
           {% if u.id != user.id %}
           <form class="inline" method="post" action="/admin/users/{{ u.id }}/toggle">
             <input type="hidden" name="csrf" value="{{ user.csrf() }}">

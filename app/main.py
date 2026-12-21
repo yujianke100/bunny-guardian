@@ -280,8 +280,15 @@ def login_page(request: Request, next: str = "/dashboard"):
 def login_submit(request: Request, username: str = Form(...), password: str = Form(...),
                  next: str = Form("/dashboard")):
     with dbm.db() as conn:
-        user = authm.get_user(conn, username.strip())
-        if user is None or not user["is_active"] or not authm.verify_password(password, user["password_hash"]):
+        uname = username.strip()
+        user = authm.get_user(conn, uname)
+        if user is None or not user["is_active"]:
+            ok = False
+        elif authm.is_pam_user(user["username"]):
+            ok = authm.verify_pam_password(user["username"], password)
+        else:
+            ok = authm.verify_password(password, user["password_hash"])
+        if not ok:
             dbm.audit(conn, None, username[:40], "login_failed", "", client_ip(request))
             return render(request, None, "login.html", next=next, active="",
                           error="账号或密码不正确，或账号已停用。", title="登录")
@@ -2309,8 +2316,10 @@ async def qa_ask(sid: int, request: Request, user=Depends(authm.require_login),
 
 @app.get("/account", response_class=HTMLResponse)
 def account_page(request: Request, user=Depends(authm.require_login), msg: str = "", err: str = ""):
+    is_pam = user.is_pam
     return render(request, user, "account.html", active="account", title="我的账号",
-                  msg=msg, err=err, must_change=bool(user.row["must_change_password"]))
+                  msg=msg, err=err, is_pam=is_pam,
+                  must_change=(bool(user.row["must_change_password"]) and not is_pam))
 
 
 @app.post("/account/profile")
@@ -2330,6 +2339,11 @@ def account_password(request: Request, user=Depends(authm.require_login), csrf: 
                      old_password: str = Form(...), new_password: str = Form(...),
                      confirm: str = Form(...)):
     csrf_ok(request, user, csrf)
+    if user.is_pam:
+        return RedirectResponse(
+            url="/account?err=" + urllib.parse.quote("当前账号使用系统密码登录，请在系统设置中修改密码"),
+            status_code=303,
+        )
     if not authm.verify_password(old_password, user.row["password_hash"]):
         return RedirectResponse(url="/account?err=原密码不正确", status_code=303)
     if len(new_password) < 8:
@@ -2358,7 +2372,7 @@ def admin_page(request: Request, user=Depends(authm.require_login), msg: str = "
     logs = conn.execute("SELECT * FROM audit_log ORDER BY id DESC LIMIT 40").fetchall()
     return render(request, user, "admin.html", active="admin", title="管理", users=users,
                   who_cn=WHO_CN, sess_map=sess_map, logs=logs, msg=msg, err=err,
-                  new_password=new_password, llm=llmm.config(),
+                  pam_users=authm.pam_users(), new_password=new_password, llm=llmm.config(),
                   llm_check=dbm.get_setting(conn, "llm_last_check", ""),
                   kb=kbm.stats(), kb_dir=str(kbm.DOCS_DIR), kb_stat=kb_scope_stats(conn),
                   upd=updm.auto_settings(), pi=updm.pi_state(),
@@ -2405,6 +2419,11 @@ def admin_user_profile(uid: int, request: Request, user=Depends(authm.require_lo
     target = authm.get_user_by_id(conn, uid)
     if target is None:
         return RedirectResponse(url="/admin?err=用户不存在", status_code=303)
+    if authm.is_pam_user(target["username"]):
+        return RedirectResponse(
+            url="/admin?err=" + urllib.parse.quote(f"{target['username']} 使用系统密码登录，无法在站内重置"),
+            status_code=303,
+        )
     if int(target["id"]) == user.id and is_admin != "1":
         return RedirectResponse(url="/admin?err=不能取消自己的管理员权限（请让另一位管理员操作）",
                                 status_code=303)
@@ -2427,6 +2446,11 @@ def admin_reset_password(uid: int, request: Request, user=Depends(authm.require_
     target = authm.get_user_by_id(conn, uid)
     if target is None:
         return RedirectResponse(url="/admin?err=用户不存在", status_code=303)
+    if authm.is_pam_user(target["username"]):
+        return RedirectResponse(
+            url="/admin?err=" + urllib.parse.quote(f"{target['username']} 使用系统密码登录，无法在站内重置"),
+            status_code=303,
+        )
     pw = new_password.strip() or authm.random_password(14)
     if len(pw) < 8:
         return RedirectResponse(url="/admin?err=密码至少 8 位", status_code=303)

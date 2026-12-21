@@ -11,7 +11,10 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import json
+import os
 import secrets
+import socket
 from datetime import datetime, timedelta
 
 from fastapi import Depends, HTTPException, Request, status
@@ -57,6 +60,50 @@ def verify_password(password: str, stored: str) -> bool:
 def random_password(length: int = 14) -> str:
     alphabet = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
     return "".join(secrets.choice(alphabet) for _ in range(length))
+
+
+def pam_sock() -> str:
+    """外部 PAM 校验 Unix Socket 路径；未配置则关闭系统口令校验。"""
+    return os.environ.get("BG_PAM_SOCK", "").strip()
+
+
+def pam_users() -> set[str]:
+    """允许走系统 PAM 校验的用户名白名单（必须同时配置 BG_PAM_SOCK 才生效）。"""
+    if not pam_sock():
+        return set()
+    raw = os.environ.get("BG_PAM_USERS", "")
+    return {u.strip() for u in raw.split(",") if u.strip()}
+
+
+def is_pam_user(username: str) -> bool:
+    return bool(username) and username in pam_users()
+
+
+def verify_pam_password(username: str, password: str) -> bool:
+    """通过外部受限 Unix Socket 校验白名单用户的系统口令（异常一律 fail-closed）。"""
+    sock_path = pam_sock()
+    if not sock_path or not is_pam_user(username):
+        return False
+    if not isinstance(password, str) or not password or len(password) > 512 or "\x00" in password:
+        return False
+    payload = (json.dumps({"username": username, "password": password}) + "\n").encode("utf-8")
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(10.0)
+            s.connect(sock_path)
+            s.sendall(payload)
+            chunks = []
+            while True:
+                chunk = s.recv(1024)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                if b"\n" in chunk or sum(len(c) for c in chunks) >= 1024:
+                    break
+        data = json.loads(b"".join(chunks).decode("utf-8").strip())
+        return isinstance(data, dict) and data.get("ok") is True
+    except Exception:
+        return False
 
 
 # ------------------------------------------------------------------ 会话
@@ -156,6 +203,10 @@ class CurrentUser:
     @property
     def is_admin(self) -> bool:
         return self.row["role"] == "admin"
+
+    @property
+    def is_pam(self) -> bool:
+        return is_pam_user(self.username)
 
     def csrf(self) -> str:
         row = self.conn.execute("SELECT csrf FROM sessions WHERE token=?", (self.token,)).fetchone()
