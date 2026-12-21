@@ -33,6 +33,26 @@
 </div>
 
 <div class="card">
+  <h2>界面</h2>
+  {# 字号（小 / 标准 / 大 / 特大）：跟右上角 🅰 是同一套按钮、同一个开关，
+     记在这台设备上（手机上看日历那几页省眼睛）。没上服务端 —— 换设备要重设。 #}
+  <div class="rowform c2">
+    <div class="span2">
+      <label>字体大小</label>
+      <div class="swatches fsrow inrow" role="group" aria-label="字体大小">
+        <button type="button" class="fsbtn" data-fs="s" aria-pressed="false" title="小">小</button>
+        <button type="button" class="fsbtn" data-fs="m" aria-pressed="false" title="标准">标准</button>
+        <button type="button" class="fsbtn" data-fs="l" aria-pressed="false" title="大">大</button>
+        <button type="button" class="fsbtn" data-fs="xl" aria-pressed="false" title="特大">特大</button>
+      </div>
+      <div class="muted" style="font-size:.78rem;margin-top:6px">
+        字号只记在这台设备上（换手机要重设一次）；右上角那个 🅰 是一样的。
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="card">
   <h2>修改密码</h2>
   <form method="post" action="/account/password" class="rowform c2">
     <input type="hidden" name="csrf" value="{{ user.csrf() }}">

@@ -687,6 +687,26 @@
       s2.setAttribute('aria-pressed', s2.getAttribute('data-accent') === a ? 'true' : 'false');
     });
   }
+  /* 字号（小 / 标准 / 大 / 特大）：只动正文字号那一个变量，见 app.css 的 --fs */
+  var FS = { s: '小', m: '标准', l: '大', xl: '特大' };
+  function applyFs(v) {
+    if (!FS[v]) v = 'm';
+    if (v === 'm') root.removeAttribute('data-fs');
+    else root.setAttribute('data-fs', v);
+    Array.prototype.forEach.call(document.querySelectorAll('.fsbtn'), function (b2) {
+      b2.setAttribute('aria-pressed', b2.getAttribute('data-fs') === v ? 'true' : 'false');
+    });
+  }
+  applyFs(saved('bg-fs', 'm'));
+  Array.prototype.forEach.call(document.querySelectorAll('.fsbtn'), function (b2) {
+    b2.addEventListener('click', function () {
+      var v = b2.getAttribute('data-fs');
+      store('bg-fs', v);
+      applyFs(v);
+      var d = b2.closest('details');
+      if (d) d.open = false;
+    });
+  });
   applyAccent(saved('bg-accent', 'rose'));
   applyTheme(saved('bg-theme', 'auto'));
   if (mq) {

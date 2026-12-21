@@ -66,9 +66,16 @@
    这个坑在浮动问答面板和日历编辑条上各踩过一次，直接全局兜住 */
 [hidden]{display:none!important}
 html{-webkit-text-size-adjust:100%}
+/* 正文字号：由设置里的「字体大小」改（base.html 把 bg-fs 套在 html 上）。
+   改的是**根字号** —— 站点里 100 多处 rem 会跟着一起放大/缩小（只改 body 字号的话，
+   那些写了 rem 的地方纹丝不动）。px 写死的那十来处不跟（多半是图标/描边）。 */
+html{font-size:16px}
+html[data-fs="s"]{font-size:15px}
+html[data-fs="l"]{font-size:17.5px}
+html[data-fs="xl"]{font-size:19px}
 body{
   margin:0;background:var(--bg);color:var(--ink);
-  font:16px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB",
+  font:1rem/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB",
        "Microsoft YaHei",system-ui,sans-serif;
   padding-bottom:calc(64px + env(safe-area-inset-bottom));
 }
@@ -111,6 +118,16 @@ code{background:var(--code-bg);padding:.1em .35em;border-radius:5px;font-size:.9
 .sw{width:24px;height:24px;border-radius:50%;border:2px solid transparent;cursor:pointer;
   background:var(--sw);padding:0;-webkit-tap-highlight-color:transparent}
 .sw[aria-pressed="true"]{border-color:var(--ink);box-shadow:0 0 0 2px var(--card) inset}
+/* 字号那一排：四个文字按钮，选中的那个描边（和色块同一套观感） */
+.swatches.fsrow{gap:6px}
+/* 「我的账号」页里那一排是**正文里的一块**，不是顶栏那种浮层（.swatches 是 absolute） */
+.rowform .swatches.fsrow.inrow{position:static;display:inline-flex;right:auto;top:auto;
+  background:none;border:0;box-shadow:none;padding:0}
+.fsbtn{border:1px solid var(--line);background:var(--card-2);color:var(--ink-2);cursor:pointer;
+  border-radius:var(--pill);padding:4px 10px;font-size:.82rem;line-height:1.4;
+  -webkit-tap-highlight-color:transparent}
+.fsbtn[aria-pressed="true"]{border-color:var(--accent);color:var(--accent);font-weight:600;
+  background:var(--accent-soft)}
 /* 右上角账号：他＝蓝底，她＝粉底，身份没设就是白的 */
 .topbar .userbox.him>summary{background:var(--you-him);border-color:var(--you-him-line);color:var(--you-him-ink);font-weight:600}
 .topbar .userbox.her>summary{background:var(--you-her);border-color:var(--you-her-line);color:var(--you-her-ink);font-weight:600}

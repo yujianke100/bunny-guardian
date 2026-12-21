@@ -14,6 +14,9 @@
         var d = document.documentElement;
         var a = localStorage.getItem('bg-accent') || 'rose';
         var p = localStorage.getItem('bg-theme') || 'auto';
+        /* 字号：也在这里先套上，免得页面先按标准字号画一遍再跳大 */
+        var fs = localStorage.getItem('bg-fs') || 'm';
+        if (fs !== 'm') d.setAttribute('data-fs', fs);
         var dark = p === 'dark' || (p === 'auto' && window.matchMedia &&
           window.matchMedia('(prefers-color-scheme: dark)').matches);
         d.setAttribute('data-accent', a);
@@ -22,7 +25,7 @@
       } catch (e) { /* 隐私模式：用默认 */ }
     })();
   </script>
-  <link rel="stylesheet" href="/static/app.css?v=20">
+  <link rel="stylesheet" href="/static/app.css?v=21">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🌸</text></svg>">
   {# 扩展（里）可以在这里追加自己的样式表/脚本 #}
   {% block head %}{% endblock %}
@@ -42,6 +45,16 @@
         <button type="button" class="sw" data-accent="purple" style="--sw:#7a4fb5" aria-pressed="false" title="紫"></button>
         <button type="button" class="sw" data-accent="amber" style="--sw:#b5761a" aria-pressed="false" title="琥珀"></button>
         <button type="button" class="sw" data-accent="ink" style="--sw:#4a5568" aria-pressed="false" title="墨灰"></button>
+      </div>
+    </details>
+    {# 字号：跟配色一样记在这台设备上（手机上调大一点，看经期日历那几页省眼睛） #}
+    <details class="picker" id="fsPick">
+      <summary class="btnicon" aria-label="字体大小" title="字体大小">🅰</summary>
+      <div class="swatches fsrow" role="group" aria-label="字体大小">
+        <button type="button" class="fsbtn" data-fs="s" aria-pressed="false" title="小">小</button>
+        <button type="button" class="fsbtn" data-fs="m" aria-pressed="false" title="标准">标准</button>
+        <button type="button" class="fsbtn" data-fs="l" aria-pressed="false" title="大">大</button>
+        <button type="button" class="fsbtn" data-fs="xl" aria-pressed="false" title="特大">特大</button>
       </div>
     </details>
     <button type="button" class="btnicon" id="themeBtn" aria-label="深浅色"
@@ -221,7 +234,7 @@
     然后在日历里打开编辑，你可以直接微调。</p>
 </dialog>
 {% endif %}
-<script src="/static/app.js?v=18"></script>
+<script src="/static/app.js?v=19"></script>
 {% block scripts %}{% endblock %}
 </body>
 </html>

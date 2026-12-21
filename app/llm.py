@@ -35,6 +35,13 @@ SETTING_KEYS = {
     "last_check": "llm_last_check",     # 最近一次连通性测试结果
     "model_list": "llm_model_list",     # 上次拉取到的可用模型列表（JSON 数组）
     "model_list_at": "llm_model_list_at",
+    "thinking": "llm_thinking",
+    "thinking_effort": "llm_thinking_effort",
+    # 上下文规模（跑团页可配）：留多少条历史、单条多少字、总量多少字
+    "ctx_recent": "llm_ctx_recent",
+    "ctx_msg": "llm_ctx_msg",
+    "ctx_budget": "llm_ctx_budget",
+    "ctx_compact": "llm_ctx_compact",
 }
 
 
@@ -179,6 +186,24 @@ def config(ns: str = "") -> dict:
         "key_hint": key_last4(ns),
         "updated_at": _from_db(setting_key("updated_at", ns)),
         "last_check": _from_db(setting_key("last_check", ns)),
+        # 思考强度：none / low / medium / high。旧开关 thinking=1 且没写强度时当 medium。
+        "thinking_effort": (
+            _from_db(setting_key("thinking_effort", ns))
+            or ("medium" if _from_db(setting_key("thinking", ns)) == "1" else "none")
+        ),
+        "thinking": (
+            (_from_db(setting_key("thinking_effort", ns))
+             or ("medium" if _from_db(setting_key("thinking", ns)) == "1" else "none"))
+            in ("low", "medium", "high")
+        ),
+        # 上下文：历史条数 / 单条上限（字）/ 总量上限（字）。都是「字」，不是 token ——
+        # 中文一个字 ≈ 半个 token，页面上按 chars/2 估。
+        "ctx_recent": int(_from_db(setting_key("ctx_recent", ns)) or 0) or 60,
+        "ctx_msg": int(_from_db(setting_key("ctx_msg", ns)) or 0) or 6000,
+        "ctx_budget": int(_from_db(setting_key("ctx_budget", ns)) or 0) or 200000,
+        # 上下文压缩：用量到一半就把前面的历史折成一段「前情提要」。
+        # 默认**开**（用户 2026-09-20 要的就是这个行为）；要关就显式勾掉，存成 "0"。
+        "ctx_compact": _from_db(setting_key("ctx_compact", ns)) != "0",
     }
 
 
@@ -227,8 +252,16 @@ def _assert_private(url: str, ns: str = "") -> None:
 
 # ------------------------------------------------------------------ 调用
 
+def _norm_effort(raw, thinking: bool) -> str:
+    s = str(raw or "").strip().lower()
+    if s in ("low", "medium", "high", "none"):
+        return s
+    return "medium" if thinking else "none"
+
+
 def _payload(messages: list[dict], stream: bool, temperature: float, max_tokens: int,
-             thinking: bool = False, cfg: dict | None = None, no_think: bool = True) -> bytes:
+             thinking: bool = False, cfg: dict | None = None, no_think: bool = True,
+             effort: str = "", skip_effort: bool = False) -> bytes:
     cfg = cfg or config()
     body = {
         "model": cfg["model"],
@@ -243,22 +276,34 @@ def _payload(messages: list[dict], stream: bool, temperature: float, max_tokens:
     # 那一个它照收不误、照样思考 —— 结果思考把 max_tokens 吃光，正文一个字不剩，
     # 表面症状是「模型没返回内容」。别删这一个。
     # 见 references/llm-endpoint-thinking.md。
-    if not thinking and no_think:
+    # 打开时要把强度一并带上（用户 2026-09-20：不能设置强度、打开也看不到过程）：
+    # 只勾开关、不发 reasoning_effort 时，有的端点（Grok）默认不走思考通道。
+    if skip_effort:
+        pass
+    elif thinking:
+        body["reasoning_effort"] = _norm_effort(effort or (cfg or {}).get("thinking_effort"), True)
+    elif no_think:
         body["reasoning_effort"] = "none"
     return json.dumps(body, ensure_ascii=False).encode("utf-8")
 
 
-def _request(messages, stream, temperature, max_tokens, timeout, ns: str = ""):
+def _request(messages, stream, temperature, max_tokens, timeout, ns: str = "",
+             thinking: bool | None = None):
     cfg = config(ns)
     if not cfg.get("base_url") or not cfg.get("model"):
         raise LLMError("还没配置模型端点。" if not ns else f"还没配置模型端点（{ns}）。")
     url = f"{cfg['base_url']}/chat/completions"
     _assert_private(url, ns)
+    if thinking is None:
+        thinking = bool(cfg.get("thinking"))
+    effort = _norm_effort(cfg.get("thinking_effort"), bool(thinking))
 
-    def _send(no_think: bool):
+    def _send(no_think: bool, skip_effort: bool = False):
         req = urllib.request.Request(
             url, data=_payload(messages, stream, temperature, max_tokens,
-                               cfg=cfg, no_think=no_think), method="POST")
+                               thinking=bool(thinking), cfg=cfg, no_think=no_think,
+                               effort=effort, skip_effort=skip_effort),
+            method="POST")
         req.add_header("Content-Type", "application/json")
         key = load_key(ns)
         if key:
@@ -266,23 +311,28 @@ def _request(messages, stream, temperature, max_tokens, timeout, ns: str = ""):
         return urllib.request.urlopen(req, timeout=timeout)
 
     try:
-        return _send(True)
+        return _send(not thinking)
     except urllib.error.HTTPError as e:
         # 有的端点不认 reasoning_effort（400/422，个别网关给 404）——
         # 去掉这个字段再来一次，别把「端点不认识这个开关」变成「模型用不了」。
         if e.code not in (400, 404, 422):
             raise
         _ = e.read()
-        return _send(False)
+        return _send(not thinking, skip_effort=True)
 
 
 def chat(messages: list[dict], temperature: float = 0.3, max_tokens: int = 1600,
-         timeout: int = 180, ns: str = "") -> str:
-    """一次性返回完整回答。"""
+         timeout: int = 180, ns: str = "", thinking: bool | None = None) -> str:
+    """一次性返回完整回答。
+
+    `thinking` 显式给 False 时**不走思考通道** —— 摘要/压缩这类活不能被思考吃掉预算
+    （与 stream_chat_events 同一个坑，见 references/llm-endpoint-thinking.md）。
+    """
     if not enabled(ns):
         raise LLMError("问答功能已在服务器配置中关闭。")
     try:
-        with _request(messages, False, temperature, max_tokens, timeout, ns=ns) as resp:
+        with _request(messages, False, temperature, max_tokens, timeout, ns=ns,
+                      thinking=thinking) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         return (data["choices"][0]["message"].get("content") or "").strip()
     except urllib.error.HTTPError as e:
@@ -294,8 +344,32 @@ def chat(messages: list[dict], temperature: float = 0.3, max_tokens: int = 1600,
         raise LLMError(f"模型返回格式异常：{e}") from e
 
 
+def _delta_think(delta) -> str:
+    """从流式 delta 里抠思考通道。各家字段名不一样，空就空，别把正文误当成思考。"""
+    if not isinstance(delta, dict):
+        return ""
+    for k in ("reasoning_content", "reasoning", "thinking", "thought"):
+        v = delta.get(k)
+        if isinstance(v, str) and v:
+            return v
+        if isinstance(v, dict):
+            s = v.get("content") or v.get("text") or ""
+            if s:
+                return str(s)
+        if isinstance(v, list):
+            bits = []
+            for p in v:
+                if isinstance(p, str):
+                    bits.append(p)
+                elif isinstance(p, dict):
+                    bits.append(str(p.get("text") or p.get("content") or ""))
+            if any(bits):
+                return "".join(bits)
+    return ""
+
+
 def stream_chat_events(messages: list[dict], temperature: float = 0.3, max_tokens: int = 1600,
-                       timeout: int = 300, ns: str = ""):
+                       timeout: int = 300, ns: str = "", thinking: bool | None = None):
     """流式返回增量事件：{"t": 正文} 或 {"r": 思考过程}。
 
     思考过程单独成通道：模型（DeepSeek/GLM/Grok 等）在正文前会先吐 `reasoning_content`，
@@ -305,7 +379,8 @@ def stream_chat_events(messages: list[dict], temperature: float = 0.3, max_token
     if not enabled(ns):
         raise LLMError("问答功能已在服务器配置中关闭。")
     try:
-        resp = _request(messages, True, temperature, max_tokens, timeout, ns=ns)
+        resp = _request(messages, True, temperature, max_tokens, timeout, ns=ns,
+                        thinking=thinking)
     except urllib.error.HTTPError as e:
         detail = e.read().decode("utf-8", "ignore")[:300]
         raise LLMError(f"模型服务返回 {e.code}：{detail}") from e
@@ -329,7 +404,7 @@ def stream_chat_events(messages: list[dict], temperature: float = 0.3, max_token
             # 和「预算被思考吃光了（length）」—— 后者靠猜是猜不出来的。
             if choice.get("finish_reason"):
                 yield {"end": choice["finish_reason"], "usage": obj.get("usage") or {}}
-            think = delta.get("reasoning_content") or delta.get("reasoning") or ""
+            think = _delta_think(delta)
             if think:
                 yield {"r": think}
             text = delta.get("content") or ""
