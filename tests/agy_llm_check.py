@@ -52,6 +52,13 @@ eff = args[args.index("--effort") + 1] if "--effort" in args else ""
 if mdl == "bad-model":
     print(json.dumps({"event": "result", "result": {"status": "ERROR", "error": "unknown model"}}))
     sys.exit(1)
+if mdl == "loud-model":
+    sys.stderr.write("W" * 131072 + "\\n")
+    sys.stderr.flush()
+if mdl == "slow-model":
+    import time
+    time.sleep(15)
+    sys.exit(0)
 print(json.dumps({"event": "init", "init": {"model": mdl}}), flush=True)
 print(json.dumps({"event": "step_update", "step_update": {"step_type": "agent_response", "state": "ACTIVE", "text_delta": f"[{mdl}:{eff}] "}}), flush=True)
 print(json.dumps({"event": "step_update", "step_update": {"step_type": "agent_response", "state": "DONE", "text_delta": "ok"}}), flush=True)
@@ -121,6 +128,24 @@ def main() -> int:
     except llmm.LLMError as e:
         got_err = str(e)
     check("agy 返回 ERROR 时抛出 LLMError", "unknown model" in got_err, got_err)
+
+    # 6. 大量 stderr 不会阻塞死锁
+    with dbm.db() as conn:
+        dbm.set_setting(conn, "trpg_llm_model", "loud-model")
+        conn.commit()
+    loud_txt = llmm.chat([{"role": "user", "content": "loud"}], ns="trpg", timeout=5)
+    check("agy 输出 128KB stderr 不会管道死锁", loud_txt == "[loud-model:xhigh] ok", loud_txt)
+
+    # 7. 超时返回明确中文提示而非 code=-9
+    with dbm.db() as conn:
+        dbm.set_setting(conn, "trpg_llm_model", "slow-model")
+        conn.commit()
+    to_err = ""
+    try:
+        llmm.chat([{"role": "user", "content": "slow"}], ns="trpg", timeout=5)
+    except llmm.LLMError as e:
+        to_err = str(e)
+    check("agy 超时返回超时提示", "超时" in to_err, to_err)
 
     print(f"\n通过 {len(PASS)} 项，失败 {len(FAIL)} 项")
     return 1 if FAIL else 0

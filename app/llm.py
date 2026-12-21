@@ -504,8 +504,39 @@ def agy_stream_events(messages: list[dict], timeout: int = 300,
         except Exception:  # noqa: BLE001
             pass
 
+    err_chunks: list[bytes] = []
+    err_bytes = 0
+
+    def _drain_err() -> None:
+        nonlocal err_bytes
+        try:
+            if proc.stderr is None:
+                return
+            while True:
+                chunk = proc.stderr.read(4096)
+                if not chunk:
+                    break
+                if err_bytes < 8192:
+                    take = chunk[:8192 - err_bytes]
+                    err_chunks.append(take)
+                    err_bytes += len(take)
+        except Exception:  # noqa: BLE001
+            pass
+
+    timed_out = threading.Event()
+    wait_sec = max(5, int(timeout))
+
+    def _on_timeout() -> None:
+        timed_out.set()
+        try:
+            proc.kill()
+        except Exception:  # noqa: BLE001
+            pass
+
     threading.Thread(target=_feed, daemon=True).start()
-    timer = threading.Timer(max(5, int(timeout)), proc.kill)
+    err_thread = threading.Thread(target=_drain_err, daemon=True)
+    err_thread.start()
+    timer = threading.Timer(wait_sec, _on_timeout)
     timer.daemon = True
     timer.start()
     saw_result = False
@@ -536,10 +567,11 @@ def agy_stream_events(messages: list[dict], timeout: int = 300,
                 yield {"end": str(res.get("finished_reason") or "stop"),
                        "usage": res.get("usage") or {}}
         rc = proc.wait(timeout=5)
+        err_thread.join(timeout=1)
         if not saw_result:
-            err_txt = ""
-            if proc.stderr is not None:
-                err_txt = proc.stderr.read().decode("utf-8", "ignore").strip()[:300]
+            if timed_out.is_set():
+                raise LLMError(f"Antigravity 生成超时（已超过 {wait_sec} 秒）")
+            err_txt = b"".join(err_chunks).decode("utf-8", "ignore").strip()[:300]
             raise LLMError(err_txt or f"Antigravity 进程异常退出（code={rc}）")
     finally:
         timer.cancel()
