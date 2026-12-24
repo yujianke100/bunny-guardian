@@ -26,6 +26,10 @@ from pathlib import Path
 
 DEFAULT_BASE = "http://127.0.0.1:8080/v1"   # 中性默认；真实端点由 deploy/config.sh 或网页配置提供
 DEFAULT_MODEL = "local-model"
+# 发请求时带的 UA：缺省 urllib 的 "Python-urllib/3.x" 会被部分中转站前的 Cloudflare
+# 直接 403「error code: 1010」——连 /v1/models 都探不到（实测 ar26710.space）。
+USER_AGENT = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 # 网页可写的配置项 → settings 表键名（健康问答，无前缀）
@@ -632,6 +636,8 @@ def _request(messages, stream, temperature, max_tokens, timeout, ns: str = "",
                                effort=effort, skip_effort=skip_effort),
             method="POST")
         req.add_header("Content-Type", "application/json")
+        req.add_header("User-Agent", USER_AGENT)
+        req.add_header("Accept", "application/json, text/event-stream")
         key = load_key(ns)
         if key:
             req.add_header("Authorization", f"Bearer {key}")
@@ -781,6 +787,8 @@ def fetch_models(timeout: int = 8, ns: str = "") -> tuple[bool, list[str], str]:
         return False, [], why
     try:
         req = urllib.request.Request(url)
+        req.add_header("User-Agent", USER_AGENT)
+        req.add_header("Accept", "application/json")
         key = load_key(ns)
         if key:
             req.add_header("Authorization", f"Bearer {key}")
