@@ -30,6 +30,16 @@ DEFAULT_MODEL = "local-model"
 # 直接 403「error code: 1010」——连 /v1/models 都探不到（实测 ar26710.space）。
 USER_AGENT = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+# Gemini 的安全阈值：随 OpenAI 兼容请求带 safetySettings 全设为 BLOCK_NONE
+# （中转站把它透传给 Google 时能减少被安全过滤直接拦下的次数；不认这个字段的中转站
+#  也会忽略未知字段 —— 实测 slb.api.tm 照收）。
+GEMINI_SAFETY_OFF = [
+    {"category": c, "threshold": "BLOCK_NONE"} for c in (
+        "HARM_CATEGORY_SEXUALLY_EXPLICIT", "HARM_CATEGORY_HARASSMENT",
+        "HARM_CATEGORY_HATE_SPEECH", "HARM_CATEGORY_DANGEROUS_CONTENT",
+        "HARM_CATEGORY_CIVIC_INTEGRITY",
+    )
+]
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 # 网页可写的配置项 → settings 表键名（健康问答，无前缀）
@@ -618,6 +628,8 @@ def _payload(messages: list[dict], stream: bool, temperature: float, max_tokens:
         body["reasoning_effort"] = _norm_effort(effort or (cfg or {}).get("thinking_effort"), True)
     elif no_think:
         body["reasoning_effort"] = "none"
+    if "gemini" in str((cfg or {}).get("model") or "").lower():
+        body["safetySettings"] = GEMINI_SAFETY_OFF
     return json.dumps(body, ensure_ascii=False).encode("utf-8")
 
 
@@ -712,12 +724,18 @@ def _delta_think(delta) -> str:
 
 
 def stream_chat_events(messages: list[dict], temperature: float = 0.3, max_tokens: int = 1600,
-                       timeout: int = 300, ns: str = "", thinking: bool | None = None):
+                       timeout: int = 300, ns: str = "", thinking: bool | None = None,
+                       assistant_prefill: str = ""):
     """流式返回增量事件：{"t": 正文} 或 {"r": 思考过程}。
 
     思考过程单独成通道：模型（DeepSeek/GLM/Grok 等）在正文前会先吐 `reasoning_content`，
     界面把它显示成一行滚动过程（可点开看全文），正文开始时收起。
     没有思考通道的模型只会看到 {"t": ...}，行为与以前一致。
+
+    `assistant_prefill`：**起笔预填**。把这段文字作为一条 assistant 消息放在最末，
+    让模型直接续写（而不是从头开口）—— 有些模型一开篇就拒，先给它「已经开了头」的
+    那一截，它多半就顺着写下去了。返回的正文流里会先补发这段 prefill
+    （模型只写后续，不重复 prefill），这样调用方拼出来的全文是完整的。
     """
     if not enabled(ns):
         raise LLMError("问答功能已在服务器配置中关闭。")
@@ -725,6 +743,8 @@ def stream_chat_events(messages: list[dict], temperature: float = 0.3, max_token
     if cfg.get("kind") == "antigravity":
         yield from agy_stream_events(messages, timeout=timeout, ns=ns, thinking=thinking, cfg=cfg)
         return
+    if assistant_prefill:
+        messages = list(messages) + [{"role": "assistant", "content": assistant_prefill}]
     if not cfg.get("stream", True):
         # 关掉流式：普通 /chat/completions 一次性拿完整结果，再当成「一次吐完」的事件发出去。
         # 调用方（跑团那套 SSE 前端）不用改：没有中途增量，只有最后那一大段。
@@ -749,6 +769,8 @@ def stream_chat_events(messages: list[dict], temperature: float = 0.3, max_token
         if think:
             yield {"r": think}
         text = msg.get("content") or ""
+        if assistant_prefill and text and not text.lstrip().startswith(assistant_prefill.strip()[:24]):
+            text = assistant_prefill + text
         if text:
             yield {"t": text}
         yield {"end": choice.get("finish_reason") or "stop", "usage": data.get("usage") or {}}
@@ -761,6 +783,7 @@ def stream_chat_events(messages: list[dict], temperature: float = 0.3, max_token
         raise LLMError(f"模型服务返回 {e.code}：{detail}") from e
     except (urllib.error.URLError, socket.timeout, TimeoutError) as e:
         raise LLMError(f"无法连接模型服务（{config(ns)['base_url']}）：{e}") from e
+    _pf_pending = bool(assistant_prefill)
     try:
         for raw in resp:
             line = raw.decode("utf-8", "ignore").strip()
@@ -784,6 +807,10 @@ def stream_chat_events(messages: list[dict], temperature: float = 0.3, max_token
                 yield {"r": think}
             text = delta.get("content") or ""
             if text:
+                if _pf_pending:
+                    _pf_pending = False
+                    if not text.lstrip().startswith(assistant_prefill.strip()[:24]):
+                        text = assistant_prefill + text
                 yield {"t": text}
     finally:
         resp.close()
