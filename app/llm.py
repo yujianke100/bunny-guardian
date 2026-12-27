@@ -50,6 +50,7 @@ SETTING_KEYS = {
     "ctx_msg": "llm_ctx_msg",
     "ctx_budget": "llm_ctx_budget",
     "ctx_compact": "llm_ctx_compact",
+    "stream": "llm_stream",             # 是否走流式（SSE）；关掉后整段一次性返回
 }
 
 
@@ -213,6 +214,8 @@ def config(ns: str = "") -> dict:
         # 上下文压缩：用量到一半就把前面的历史折成一段「前情提要」。
         # 默认**开**（用户 2026-09-20 要的就是这个行为）；要关就显式勾掉，存成 "0"。
         "ctx_compact": _from_db(setting_key("ctx_compact", ns)) != "0",
+        # 流式开关：默认开；显式存了 "0" 才关（关掉＝普通 /chat/completions，非 stream）。
+        "stream": _from_db(setting_key("stream", ns)) != "0",
     }
 
 
@@ -721,6 +724,34 @@ def stream_chat_events(messages: list[dict], temperature: float = 0.3, max_token
     cfg = config(ns)
     if cfg.get("kind") == "antigravity":
         yield from agy_stream_events(messages, timeout=timeout, ns=ns, thinking=thinking, cfg=cfg)
+        return
+    if not cfg.get("stream", True):
+        # 关掉流式：普通 /chat/completions 一次性拿完整结果，再当成「一次吐完」的事件发出去。
+        # 调用方（跑团那套 SSE 前端）不用改：没有中途增量，只有最后那一大段。
+        # 有的中转站不带 stream 时上游审查/改写的触发率低一些（用户 2026-12-27 的猜想，待实测）。
+        try:
+            with _request(messages, False, temperature, max_tokens, timeout, ns=ns,
+                          thinking=thinking) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", "ignore")[:300]
+            raise LLMError(f"模型服务返回 {e.code}：{detail}") from e
+        except (urllib.error.URLError, socket.timeout, TimeoutError) as e:
+            raise LLMError(f"无法连接模型服务（{config(ns)['base_url']}）：{e}") from e
+        except (KeyError, IndexError, json.JSONDecodeError) as e:
+            raise LLMError(f"模型返回格式异常：{e}") from e
+        try:
+            choice = data["choices"][0]
+            msg = choice.get("message") or {}
+        except (KeyError, IndexError, TypeError):
+            raise LLMError("模型返回里没有 choices")
+        think = _delta_think(msg)
+        if think:
+            yield {"r": think}
+        text = msg.get("content") or ""
+        if text:
+            yield {"t": text}
+        yield {"end": choice.get("finish_reason") or "stop", "usage": data.get("usage") or {}}
         return
     try:
         resp = _request(messages, True, temperature, max_tokens, timeout, ns=ns,
