@@ -634,8 +634,12 @@ def _payload(messages: list[dict], stream: bool, temperature: float, max_tokens:
 
 
 def _request(messages, stream, temperature, max_tokens, timeout, ns: str = "",
-             thinking: bool | None = None):
+             thinking: bool | None = None, model_override: str = ""):
     cfg = config(ns)
+    if model_override:
+        # 临时换一个模型（拒答兜底 / 换模型重试用）：不动库里的默认设置
+        cfg = dict(cfg)
+        cfg["model"] = model_override
     if not cfg.get("base_url") or not cfg.get("model"):
         raise LLMError("还没配置模型端点。" if not ns else f"还没配置模型端点（{ns}）。")
     url = f"{cfg['base_url']}/chat/completions"
@@ -725,7 +729,7 @@ def _delta_think(delta) -> str:
 
 def stream_chat_events(messages: list[dict], temperature: float = 0.3, max_tokens: int = 1600,
                        timeout: int = 300, ns: str = "", thinking: bool | None = None,
-                       assistant_prefill: str = ""):
+                       assistant_prefill: str = "", model_override: str = ""):
     """流式返回增量事件：{"t": 正文} 或 {"r": 思考过程}。
 
     思考过程单独成通道：模型（DeepSeek/GLM/Grok 等）在正文前会先吐 `reasoning_content`，
@@ -751,7 +755,7 @@ def stream_chat_events(messages: list[dict], temperature: float = 0.3, max_token
         # 有的中转站不带 stream 时上游审查/改写的触发率低一些（用户 2026-12-27 的猜想，待实测）。
         try:
             with _request(messages, False, temperature, max_tokens, timeout, ns=ns,
-                          thinking=thinking) as resp:
+                          thinking=thinking, model_override=model_override) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
             detail = e.read().decode("utf-8", "ignore")[:300]
@@ -777,7 +781,7 @@ def stream_chat_events(messages: list[dict], temperature: float = 0.3, max_token
         return
     try:
         resp = _request(messages, True, temperature, max_tokens, timeout, ns=ns,
-                        thinking=thinking)
+                        thinking=thinking, model_override=model_override)
     except urllib.error.HTTPError as e:
         detail = e.read().decode("utf-8", "ignore")[:300]
         raise LLMError(f"模型服务返回 {e.code}：{detail}") from e
